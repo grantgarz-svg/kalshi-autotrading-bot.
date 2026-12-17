@@ -6,11 +6,11 @@ import uuid
 import base64
 import json
 import csv
-import re
+import inspect
 import threading
 import asyncio
 import websockets
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from urllib.parse import urlparse
 from pathlib import Path
 
@@ -29,7 +29,7 @@ st.set_page_config(
 )
 
 st.title("🌪️ Vortex Scalper Pro - WebSocket Streaming Engine")
-st.caption("High-frequency Kalshi trading dashboard with live WebSocket ticks, universal position stop-losses, and diagnostic logging")
+st.caption("High-frequency Kalshi trading dashboard with live WebSocket ticks, fail-closed risk caps, and universal position stop-losses")
 
 
 # ============================================================
@@ -44,6 +44,53 @@ DEMO_WS_URL = "wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2"
 
 LOG_FILE = Path("kalshi_orders.csv")
 ZERO = Decimal("0")
+ACCOUNT_REFRESH_SECONDS = 5.0
+
+
+# ============================================================
+# THREAD-SAFE WEBSOCKET STATE
+# ============================================================
+
+class SharedWSState:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.thread = None
+        self.active_ticker = None
+        self.up_ask_display = "--"
+        self.down_ask_display = "--"
+        self.price_history = {}  # {ticker: [cents, ...]}
+        self.pending_logs = []
+
+    def push_log(self, message):
+        stamp = dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%S")
+        with self.lock:
+            self.pending_logs.append(f"[{stamp}] {message}")
+            self.pending_logs = self.pending_logs[-50:]
+
+    def drain_logs(self):
+        with self.lock:
+            logs = list(self.pending_logs)
+            self.pending_logs.clear()
+            return logs
+
+    def update_tick(self, ticker, yes_ask_cents, no_ask_cents):
+        with self.lock:
+            self.active_ticker = ticker
+            self.up_ask_display = f"{yes_ask_cents}¢" if yes_ask_cents > 0 else "--"
+            self.down_ask_display = f"{no_ask_cents}¢" if no_ask_cents > 0 else "--"
+            hist = self.price_history.setdefault(ticker, [])
+            hist.append(yes_ask_cents)
+            self.price_history[ticker] = hist[-100:]
+
+    def snapshot(self):
+        with self.lock:
+            return {
+                "active_ticker": self.active_ticker,
+                "up_ask_display": self.up_ask_display,
+                "down_ask_display": self.down_ask_display,
+                "price_history": {k: list(v) for k, v in self.price_history.items()},
+            }
 
 
 # ============================================================
@@ -56,10 +103,14 @@ DEFAULTS = {
     "logs": [],
     "trade_logs": [],
     "paper_trades": [],
-    "paper_positions": {},      
-    "paper_realized_pnl": ZERO, 
-    "live_entry_prices": {},    # Instant cache for live fill entry prices
+    "paper_positions": {},
+    "paper_realized_pnl": ZERO,
+    "live_entry_prices": {},
     "starting_live_balance": None,
+    "cached_live_balance": ZERO,
+    "cached_daily_spent": None,
+    "last_account_refresh": 0.0,
+    "force_account_refresh": True,
     "last_trade_time": None,
     "active_ticker": None,
     "up_ask_display": "--",
@@ -67,15 +118,17 @@ DEFAULTS = {
     "last_order_id": None,
     "last_client_order_id": None,
     "last_fill_count": ZERO,
-    "bot_positions": {},
     "blacklisted_tickers": set(),
     "last_status_log": None,
-    "price_history": [],
+    "price_history": {},  # {ticker: [cents, ...]}
 }
 
 for key, value in DEFAULTS.items():
     if key not in st.session_state:
         st.session_state[key] = value
+
+if "ws_state" not in st.session_state:
+    st.session_state.ws_state = SharedWSState()
 
 
 # ============================================================
@@ -84,11 +137,20 @@ for key, value in DEFAULTS.items():
 
 def D(value, default="0"):
     try:
-        if value is None:
+        if value is None or value == "":
             return Decimal(default)
         return Decimal(str(value))
     except (InvalidOperation, ValueError, TypeError):
         return Decimal(default)
+
+
+def dollars_to_cents(value):
+    d = D(value, "0")
+    if d <= 0:
+        return 0
+    if d > 1:
+        return int(d.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    return int((d * Decimal("100")).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
 def now_utc():
@@ -99,12 +161,14 @@ def log(message):
     stamp = now_utc().strftime("%H:%M:%S")
     line = f"[{stamp}] {message}"
     st.session_state.logs.append(line)
-    st.session_state.logs = st.session_state.logs[-30:]
+    st.session_state.logs = st.session_state.logs[-40:]
+
 
 def log_once(msg_key, message):
     if st.session_state.get("last_status_log") != msg_key:
         log(message)
         st.session_state["last_status_log"] = msg_key
+
 
 def append_order_log(row):
     fields = [
@@ -211,7 +275,7 @@ class KalshiClient:
             "source_exchange_shard": int(source_shard),
             "destination_exchange_shard": int(dest_shard),
             "source_subaccount": 0,
-            "destination_subaccount": 0
+            "destination_subaccount": 0,
         }
         return self.request("POST", "/portfolio/intra_exchange_instance_transfer", body=body)
 
@@ -233,7 +297,7 @@ class KalshiClient:
         return self.request("GET", f"/portfolio/orders/{order_id}")
 
     def create_v2_order(self, ticker, client_order_id, book_side, contracts, price_dollars, reduce_only=False):
-        formatted_price = f"{float(price_dollars):.4f}"
+        formatted_price = f"{D(price_dollars):.4f}"
         body = {
             "ticker": ticker,
             "client_order_id": client_order_id,
@@ -248,13 +312,15 @@ class KalshiClient:
 
 
 # ============================================================
-# WEBSOCKET BACKGROUND STREAMING ENGINE
+# WEBSOCKET BACKGROUND STREAMING ENGINE (THREAD-SAFE)
 # ============================================================
 
-async def ws_listener(key_id, private_key_obj, demo):
+async def ws_listener(ws_state, key_id, private_key_obj, demo, series_prefix):
     ws_url = DEMO_WS_URL if demo else PROD_WS_URL
-    
-    while st.session_state.get("running", False):
+    connect_params = inspect.signature(websockets.connect).parameters
+    header_kwarg = "additional_headers" if "additional_headers" in connect_params else "extra_headers"
+
+    while not ws_state.stop_event.is_set():
         try:
             timestamp = str(int(time.time() * 1000))
             signature = create_signature(private_key_obj, timestamp, "GET", "/trade-api/ws/v2")
@@ -264,48 +330,65 @@ async def ws_listener(key_id, private_key_obj, demo):
                 "KALSHI-ACCESS-TIMESTAMP": timestamp,
             }
 
-            async with websockets.connect(ws_url, extra_headers=headers) as websocket:
+            async with websockets.connect(ws_url, **{header_kwarg: headers}) as websocket:
                 sub_msg = {
                     "id": 1,
                     "cmd": "subscribe",
                     "params": {
-                        "channels": ["ticker", "orderbook_delta"]
-                    }
+                        "channels": ["ticker"]
+                    },
                 }
                 await websocket.send(json.dumps(sub_msg))
-                log("⚡ WebSocket connected: Streaming live ticks!")
+                ws_state.push_log("⚡ WebSocket connected: Streaming live ticks!")
 
-                async for message in websocket:
-                    if not st.session_state.get("running", False):
-                        break
-                    
+                while not ws_state.stop_event.is_set():
+                    try:
+                        message = await asyncio.wait_for(websocket.recv(), timeout=1.0)
+                    except asyncio.TimeoutError:
+                        continue
+
                     data = json.loads(message)
                     if data.get("type") == "ticker":
                         msg_body = data.get("msg", {})
                         t = msg_body.get("market_ticker")
-                        yes_ask = int(float(msg_body.get("yes_ask_dollars", 0)) * 100) if msg_body.get("yes_ask_dollars") else 0
-                        no_ask = int(float(msg_body.get("no_ask_dollars", 0)) * 100) if msg_body.get("no_ask_dollars") else 0
-                        
-                        if t and yes_ask > 0:
-                            st.session_state.active_ticker = t
-                            st.session_state.up_ask_display = f"{yes_ask}¢"
-                            st.session_state.down_ask_display = f"{no_ask}¢" if no_ask > 0 else "--"
-                            st.session_state.price_history.append(yes_ask)
-                            st.session_state.price_history = st.session_state.price_history[-100:]
+                        if not t:
+                            continue
+                        if series_prefix and not t.upper().startswith(series_prefix.upper()):
+                            continue
+
+                        yes_ask = dollars_to_cents(msg_body.get("yes_ask_dollars") or msg_body.get("yes_ask"))
+                        no_ask = dollars_to_cents(msg_body.get("no_ask_dollars") or msg_body.get("no_ask"))
+                        if yes_ask > 0:
+                            ws_state.update_tick(t, yes_ask, no_ask)
 
         except Exception as e:
-            log(f"⚠️ WebSocket dropped: {e}. Reconnecting in 3s...")
+            if ws_state.stop_event.is_set():
+                break
+            ws_state.push_log(f"⚠️ WebSocket dropped: {e}. Reconnecting in 3s...")
             await asyncio.sleep(3)
 
 
-def start_websocket_thread(key_id, private_key_obj, demo):
+def start_websocket_thread(ws_state, key_id, private_key_obj, demo, series_prefix):
+    if ws_state.thread and ws_state.thread.is_alive():
+        return
+
+    ws_state.stop_event.clear()
+
     def run():
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
-        loop.run_until_complete(ws_listener(key_id, private_key_obj, demo))
+        try:
+            loop.run_until_complete(ws_listener(ws_state, key_id, private_key_obj, demo, series_prefix))
+        finally:
+            loop.close()
 
     t = threading.Thread(target=run, daemon=True)
+    ws_state.thread = t
     t.start()
+
+
+def stop_websocket_thread(ws_state):
+    ws_state.stop_event.set()
 
 
 # ============================================================
@@ -337,17 +420,20 @@ def get_both_prices(client, ticker):
         ob = res.get("orderbook_fp") or res.get("orderbook") or res
         yes_levels = ob.get("yes_dollars") or ob.get("yes") or []
         no_levels = ob.get("no_dollars") or ob.get("no") or []
-        
+
         def extract_best_bid(levels):
-            if not levels: return 0
+            if not levels:
+                return 0
             lvl = levels[-1]
-            if isinstance(lvl, (list, tuple)): return int(float(lvl[0]) * 100)
-            if isinstance(lvl, dict): return int(float(lvl.get("price", 0)) * 100)
+            if isinstance(lvl, (list, tuple)):
+                return dollars_to_cents(lvl[0])
+            if isinstance(lvl, dict):
+                return dollars_to_cents(lvl.get("price", 0))
             return 0
 
         yes_bid = extract_best_bid(yes_levels)
         no_bid = extract_best_bid(no_levels)
-        
+
         yes_ask = (100 - no_bid) if no_bid > 0 else 0
         no_ask = (100 - yes_bid) if yes_bid > 0 else 0
 
@@ -356,18 +442,27 @@ def get_both_prices(client, ticker):
         return None
 
 
-def evaluate_historical_memory(price_history, intended_outcome):
-    if len(price_history) < 5:
+def evaluate_historical_memory(price_history_list, intended_outcome):
+    if len(price_history_list) < 5:
         return True
-    recent = price_history[-20:]
+    recent = price_history_list[-20:]
     momentum = recent[-1] - recent[0]
     if intended_outcome == "YES":
         return momentum >= -3
-    else:
-        return momentum <= 3
+    return momentum <= 3
 
 
-def find_active_market_with_liquidity(client, series_ticker, min_expiry_mins=0, outcome_mode="YES", min_up=15, max_up=65, min_down=15, max_down=65, use_memory_filter=True):
+def find_active_market_with_liquidity(
+    client,
+    series_ticker,
+    min_expiry_mins=0,
+    outcome_mode="YES",
+    min_up=15,
+    max_up=65,
+    min_down=15,
+    max_down=65,
+    use_memory_filter=True,
+):
     try:
         res = client.get_markets(series_ticker=series_ticker, limit=30)
         markets = res.get("markets", [])
@@ -375,10 +470,16 @@ def find_active_market_with_liquidity(client, series_ticker, min_expiry_mins=0, 
         return None, None, 0
 
     open_markets = [m for m in markets if str(m.get("status", "")).lower() not in ("closed", "settled", "finalized")]
-    valid_markets = [m for m in open_markets if market_minutes_remaining(m) is not None and market_minutes_remaining(m) > min_expiry_mins]
+    valid_markets = [
+        m for m in open_markets
+        if market_minutes_remaining(m) is not None and market_minutes_remaining(m) > min_expiry_mins
+    ]
 
     if not valid_markets:
-        valid_markets = [m for m in open_markets if market_minutes_remaining(m) is not None and market_minutes_remaining(m) > 0]
+        valid_markets = [
+            m for m in open_markets
+            if market_minutes_remaining(m) is not None and market_minutes_remaining(m) > 0
+        ]
 
     if not valid_markets:
         return None, None, 0
@@ -388,25 +489,27 @@ def find_active_market_with_liquidity(client, series_ticker, min_expiry_mins=0, 
         prices = get_both_prices(client, t)
         if not prices:
             continue
-        
+
         ask_up = prices["YES"]["ask"]
         ask_down = prices["NO"]["ask"]
-        
+
         st.session_state.active_ticker = t
         st.session_state.up_ask_display = f"{ask_up}¢" if ask_up > 0 else "--"
         st.session_state.down_ask_display = f"{ask_down}¢" if ask_down > 0 else "--"
 
-        st.session_state.price_history.append(ask_up)
-        st.session_state.price_history = st.session_state.price_history[-100:]
+        hist = st.session_state.price_history.setdefault(t, [])
+        if ask_up > 0:
+            hist.append(ask_up)
+            st.session_state.price_history[t] = hist[-100:]
 
         if outcome_mode in ["YES", "BOTH"]:
             if min_up <= ask_up <= max_up:
-                if not use_memory_filter or evaluate_historical_memory(st.session_state.price_history, "YES"):
+                if not use_memory_filter or evaluate_historical_memory(st.session_state.price_history[t], "YES"):
                     return m, "YES", ask_up
 
         if outcome_mode in ["NO", "BOTH"]:
             if min_down <= ask_down <= max_down:
-                if not use_memory_filter or evaluate_historical_memory(st.session_state.price_history, "NO"):
+                if not use_memory_filter or evaluate_historical_memory(st.session_state.price_history[t], "NO"):
                     return m, "NO", ask_down
 
         time.sleep(0.02)
@@ -437,7 +540,7 @@ def extract_all_positions(positions_response):
             raw = row.get("count") or row.get("balance") or 0
         position = D(raw)
         row_outcome = str(row.get("outcome", row.get("side", ""))).upper()
-        
+
         if position > 0:
             oc = "YES" if row_outcome not in ("NO", "DOWN") else "NO"
             active_positions.append({"ticker": row_ticker, "outcome": oc, "contracts": position})
@@ -449,16 +552,22 @@ def extract_all_positions(positions_response):
 
 def reconstruct_average_entry(fills, ticker, outcome):
     relevant = []
+    target_outcome = outcome.upper()
     for fill in fills:
         if fill.get("ticker") and fill.get("ticker") != ticker:
+            continue
+        fill_side = str(fill.get("side", fill.get("outcome", ""))).upper()
+        if fill_side in ("YES", "NO") and fill_side != target_outcome:
             continue
         action = str(fill.get("action", "")).upper()
         if action not in ("BUY", "SELL"):
             continue
         qty = D(fill.get("count_fp") or fill.get("count") or 0)
         price = D(fill.get("price_dollars") or fill.get("price") or 0)
-        if price > 1: price = price / D(100)
-        if qty <= 0 or price <= 0: continue
+        if price > 1:
+            price = price / D(100)
+        if qty <= 0 or price <= 0:
+            continue
         relevant.append((str(fill.get("created_time", "")), action, qty, price))
 
     relevant.sort(key=lambda x: x[0])
@@ -469,14 +578,16 @@ def reconstruct_average_entry(fills, ticker, outcome):
         else:
             remaining = qty
             while remaining > 0 and lots:
-                l_qty, l_price = lots[0]
+                l_qty, _ = lots[0]
                 take = min(remaining, l_qty)
                 lots[0][0] -= take
                 remaining -= take
-                if lots[0][0] <= 0: lots.pop(0)
+                if lots[0][0] <= 0:
+                    lots.pop(0)
 
     total_qty = sum((l[0] for l in lots), ZERO)
-    if total_qty <= 0: return None
+    if total_qty <= 0:
+        return None
     total_cost = sum((l[0] * l[1] for l in lots), ZERO)
     return total_cost / total_qty
 
@@ -495,7 +606,8 @@ def calculate_daily_spend(client):
             continue
         qty = D(fill.get("count_fp") or fill.get("count") or 0)
         price = D(fill.get("price_dollars") or fill.get("price") or 0)
-        if price > 1: price = price / D(100)
+        if price > 1:
+            price = price / D(100)
         fee = D(fill.get("fee_cost", 0))
         total += (qty * price) + fee
     return total
@@ -520,7 +632,7 @@ def submit_trade(client, mode, ticker, outcome, action, contracts, outcome_cents
     book_price = outcome_price_to_book_price(outcome, action, outcome_cents)
     estimated_cost = D(contracts) * (D(outcome_cents) / D(100))
     client_order_id = make_client_order_id()
-    
+
     st.session_state.last_client_order_id = client_order_id
     pos_key = f"{ticker}_{outcome}"
 
@@ -528,7 +640,12 @@ def submit_trade(client, mode, ticker, outcome, action, contracts, outcome_cents
         contracts_d = D(contracts)
         price_d = D(outcome_cents) / D(100)
         if pos_key not in st.session_state.paper_positions:
-            st.session_state.paper_positions[pos_key] = {"contracts": ZERO, "avg_cost": ZERO, "ticker": ticker, "outcome": outcome}
+            st.session_state.paper_positions[pos_key] = {
+                "contracts": ZERO,
+                "avg_cost": ZERO,
+                "ticker": ticker,
+                "outcome": outcome,
+            }
         pos = st.session_state.paper_positions[pos_key]
         if action == "BUY":
             total_current_cost = pos["contracts"] * pos["avg_cost"]
@@ -551,59 +668,87 @@ def submit_trade(client, mode, ticker, outcome, action, contracts, outcome_cents
             "Contracts": contracts,
             "Price": f"{outcome_cents}¢",
             "Cost/Value": f"${estimated_cost:.2f}",
-            "Status": "Filled"
+            "Status": "Filled",
         }
         st.session_state.trade_logs.append(trade_entry)
         st.session_state.paper_trades.append(trade_entry)
         return {
-            "order_id": "PAPER", "client_order_id": client_order_id,
-            "fill_count": D(contracts), "remaining_count": ZERO, "status": "paper_fill",
+            "order_id": "PAPER",
+            "client_order_id": client_order_id,
+            "fill_count": D(contracts),
+            "remaining_count": ZERO,
+            "status": "paper_fill",
         }
 
     try:
         response = client.create_v2_order(
-            ticker=ticker, client_order_id=client_order_id, book_side=book_side,
-            contracts=contracts, price_dollars=book_price, reduce_only=reduce_only,
+            ticker=ticker,
+            client_order_id=client_order_id,
+            book_side=book_side,
+            contracts=contracts,
+            price_dollars=book_price,
+            reduce_only=reduce_only,
         )
         order = response.get("order", response)
         order_id = order.get("order_id")
-        fill_count_value = D(order.get("fill_count") or order.get("fill_count_fp"))
-        remaining = D(order.get("remaining_count") or order.get("remaining_count_fp"))
+        fill_count_value = D(order.get("fill_count") or order.get("fill_count_fp") or 0)
+        remaining = D(order.get("remaining_count") or order.get("remaining_count_fp") or 0)
         status = order.get("status", "submitted")
 
         st.session_state.last_order_id = order_id
         st.session_state.last_fill_count = fill_count_value
+        st.session_state.force_account_refresh = True
 
-        if action == "BUY":
-            st.session_state.live_entry_prices[pos_key] = D(outcome_cents) / D(100)
-        elif action == "SELL":
+        # Only cache entry price if we actually filled
+        if action == "BUY" and fill_count_value > 0:
+            avg_fill = order.get("average_fill_price")
+            if avg_fill is not None:
+                avg_fill_d = D(avg_fill)
+                if avg_fill_d > 1:
+                    avg_fill_d = avg_fill_d / D(100)
+                st.session_state.live_entry_prices[pos_key] = avg_fill_d
+            else:
+                st.session_state.live_entry_prices[pos_key] = D(outcome_cents) / D(100)
+        elif action == "SELL" and fill_count_value > 0 and remaining == 0:
             st.session_state.live_entry_prices.pop(pos_key, None)
 
         append_order_log({
-            "timestamp": now_utc().isoformat(), "mode": mode, "ticker": ticker,
-            "outcome": outcome, "action": action, "book_side": book_side,
-            "contracts": contracts, "price": f"{book_price:.4f}",
-            "estimated_cost": f"{estimated_cost:.4f}", "order_id": order_id or "",
-            "client_order_id": client_order_id, "fill_count": f"{fill_count_value:.2f}",
-            "remaining_count": f"{remaining:.2f}", "status": status, "error": "",
+            "timestamp": now_utc().isoformat(),
+            "mode": mode,
+            "ticker": ticker,
+            "outcome": outcome,
+            "action": action,
+            "book_side": book_side,
+            "contracts": contracts,
+            "price": f"{book_price:.4f}",
+            "estimated_cost": f"{estimated_cost:.4f}",
+            "order_id": order_id or "",
+            "client_order_id": client_order_id,
+            "fill_count": f"{fill_count_value:.2f}",
+            "remaining_count": f"{remaining:.2f}",
+            "status": status,
+            "error": "",
         })
-        log(f"🟢 LIVE ORDER {action}: {contracts} {outcome} {ticker} @ {outcome_cents}¢")
-        
+        log(f"🟢 LIVE ORDER {action}: {fill_count_value}/{contracts} {outcome} {ticker} @ {outcome_cents}¢ ({status})")
+
         st.session_state.trade_logs.append({
             "Time": now_utc().strftime("%H:%M:%S"),
             "Mode": mode,
             "Action": action,
             "Outcome": outcome,
             "Ticker": ticker,
-            "Contracts": contracts,
+            "Contracts": int(fill_count_value),
             "Price": f"{outcome_cents}¢",
             "Cost/Value": f"${estimated_cost:.2f}",
-            "Status": status
+            "Status": status,
         })
 
         return {
-            "order_id": order_id, "client_order_id": client_order_id,
-            "fill_count": fill_count_value, "remaining_count": remaining, "status": status,
+            "order_id": order_id,
+            "client_order_id": client_order_id,
+            "fill_count": fill_count_value,
+            "remaining_count": remaining,
+            "status": status,
         }
     except Exception as error:
         log(f"❌ LIVE ORDER FAILED: {error}")
@@ -626,29 +771,29 @@ def manage_position(client, mode, position, avg_entry, take_profit_pct, stop_los
         mins_left = market_minutes_remaining(market)
 
         prices = get_both_prices(client, ticker)
-        if not prices: 
+        if not prices:
             log(f"⚠️ Warning: Could not fetch prices for {ticker} during exit check.")
             return False
         current_bid = prices[outcome]["bid"]
         if current_bid <= 0:
-            log(f"⏳ Holding {ticker} {outcome}: Current order book bid is 0¢ (no active buyers yet).")
+            log_once(f"nobid_{ticker}", f"⏳ Holding {ticker} {outcome}: Current order book bid is 0¢ (no active buyers yet).")
             return False
     except Exception as e:
         log(f"⚠️ Exit check API error for {ticker}: {e}")
         return False
 
     current = D(current_bid) / D(100)
-
     pos_key = f"{ticker}_{outcome}"
+
     if mode == "LIVE TRADING":
         if pos_key in st.session_state.live_entry_prices:
             avg_entry = st.session_state.live_entry_prices[pos_key]
         elif avg_entry is None or avg_entry <= 0:
-            log(f"⚠️ Holding {ticker}: Live entry price cache missing.")
+            log_once(f"nocache_{ticker}", f"⚠️ Holding {ticker}: Live entry price cache missing.")
             return False
 
     if avg_entry is None or avg_entry <= 0:
-        log(f"⚠️ Holding {ticker}: Average entry cost is invalid (${avg_entry}).")
+        log_once(f"badentry_{ticker}", f"⚠️ Holding {ticker}: Average entry cost is invalid (${avg_entry}).")
         return False
 
     roi_pct = ((current - avg_entry) / avg_entry) * D(100)
@@ -662,21 +807,33 @@ def manage_position(client, mode, position, avg_entry, take_profit_pct, stop_los
         reason = f"TIME PANIC EXIT ({roi_pct:.2f}%)"
 
     if reason is None:
-        log_once(f"holding_{ticker}", f"📊 Holding {ticker} {outcome} | Entry: ${avg_entry:.4f} | Bid: ${current:.4f} | ROI: {roi_pct:+.2f}% (TP: +{take_profit_pct}%, SL: -{stop_loss_pct}%)")
+        log_once(
+            f"holding_{ticker}",
+            f"📊 Holding {ticker} {outcome} | Entry: ${avg_entry:.4f} | Bid: ${current:.4f} | ROI: {roi_pct:+.2f}% (TP: +{take_profit_pct}%, SL: -{stop_loss_pct}%)",
+        )
         return False
 
     log(f"🌪️ VORTEX {reason}: {ticker} {outcome} entry=${avg_entry:.4f}, bid=${current:.4f}")
-    submit_trade(
-        client=client, mode=mode, ticker=ticker, outcome=outcome,
-        action="SELL", contracts=contracts, outcome_cents=current_bid, reduce_only=True,
+    res = submit_trade(
+        client=client,
+        mode=mode,
+        ticker=ticker,
+        outcome=outcome,
+        action="SELL",
+        contracts=contracts,
+        outcome_cents=current_bid,
+        reduce_only=True,
     )
 
-    if reason.startswith(("STOP LOSS", "TIME PANIC EXIT", "TAKE PROFIT")):
+    # Only clear and blacklist if the exit fully filled; otherwise retry next tick
+    if res["fill_count"] > 0 and res["remaining_count"] == 0:
         st.session_state.blacklisted_tickers.add(pos_key)
         st.session_state.live_entry_prices.pop(pos_key, None)
-        st.session_state["last_status_log"] = None 
+        st.session_state["last_status_log"] = None
+        return True
 
-    return True
+    log(f"⚠️ Exit order for {ticker} did not fully fill ({res['fill_count']}/{contracts}). Will retry next tick.")
+    return False
 
 
 # ============================================================
@@ -704,14 +861,14 @@ with st.sidebar:
         outcome_mode = "NO"
     else:
         outcome_mode = "BOTH"
-        
+
     use_memory_filter = st.checkbox("🧠 Enable Historical Memory Filter", value=True)
 
     st.divider()
     st.header("💰 Risk & Panic Exit")
-    max_dollars_trade = st.number_input("Maximum dollars per trade", min_value=0.01, max_value=10000.00, value=1.00, step=0.50)
-    daily_cap = st.number_input("Daily spending cap", min_value=0.01, max_value=100000.00, value=3.00, step=1.00)
-    
+    max_dollars_trade = st.number_input("Maximum dollars per trade", min_value=0.01, max_value=10000.00, value=5.00, step=0.50)
+    daily_cap = st.number_input("Daily spending cap", min_value=0.01, max_value=100000.00, value=15.00, step=1.00)
+
     min_entry_up, max_entry_up = 15, 65
     min_entry_down, max_entry_down = 15, 65
 
@@ -730,11 +887,11 @@ with st.sidebar:
             min_entry_down = st.slider("Min DOWN", 1, 99, 15, format="%d¢", key="min_down")
         with c4:
             max_entry_down = st.slider("Max DOWN", 1, 99, 65, format="%d¢", key="max_down")
-        
+
     max_spread = st.slider("Max Bid/Ask Spread", min_value=1, max_value=50, value=5, format="%d¢")
     cooldown = st.slider("Cooldown between entries", min_value=10, max_value=1800, value=45, step=5, format="%d seconds")
     min_minutes_to_expiry = st.number_input("Do not enter if expiration is closer than", min_value=0.0, max_value=120.0, value=2.0, step=0.5)
-    
+
     take_profit_pct = st.number_input("Take profit % (ROI)", min_value=0.0, max_value=500.0, value=8.0, step=1.0)
     stop_loss_pct = st.number_input("Stop loss % (ROI)", min_value=0.0, max_value=99.0, value=15.0, step=1.0)
 
@@ -758,7 +915,10 @@ with st.sidebar:
 
 live_confirmed = False
 if trading_mode == "LIVE TRADING":
-    st.warning("⚠️ LIVE TRADING CAN PLACE REAL MONEY ORDERS.")
+    if demo_mode:
+        st.info("ℹ️ LIVE TRADING is pointed at the Kalshi Demo API (simulated funds).")
+    else:
+        st.warning("⚠️ LIVE TRADING ON PRODUCTION CAN PLACE REAL MONEY ORDERS.")
     confirmation = st.text_input("Type LIVE I UNDERSTAND to enable live orders", type="password")
     live_confirmed = (confirmation.strip() == "LIVE I UNDERSTAND")
     if not live_confirmed:
@@ -785,23 +945,23 @@ with c1:
                     bal_data = auto_client.get_balance()
                     total_cents = int(bal_data.get("balance", 0))
                     st.session_state.starting_live_balance = D(total_cents) / D(100)
-                    
-                    if "KXBTC" in series_ticker.upper() or "CRYPTO" in series_ticker.upper():
+
+                    if not demo_mode and ("KXBTC" in series_ticker.upper() or "CRYPTO" in series_ticker.upper()):
                         target_shard = 2
                         if total_cents > 0:
                             auto_client.intra_exchange_transfer(amount_cents=total_cents, source_shard=0, dest_shard=target_shard)
                             log(f"🌪️ Transferred {total_cents} cents to Crypto Shard {target_shard}!")
-                    time.sleep(1)
+                    time.sleep(0.5)
                 except Exception as e:
-                    pass
+                    log(f"⚠️ Startup balance/shard check note: {e}")
 
             st.session_state.running = True
             st.session_state.emergency_stop = False
-            
-            # Start WebSocket Streaming Thread
+            st.session_state.force_account_refresh = True
+
             try:
                 pk_obj = load_private_key(private_key_text)
-                start_websocket_thread(key_id, pk_obj, demo_mode)
+                start_websocket_thread(st.session_state.ws_state, key_id, pk_obj, demo_mode, series_ticker)
             except Exception as ws_err:
                 log(f"⚠️ Failed to start WebSocket thread: {ws_err}")
 
@@ -811,6 +971,7 @@ with c1:
 with c2:
     if st.button("⏹ STOP", use_container_width=True):
         st.session_state.running = False
+        stop_websocket_thread(st.session_state.ws_state)
         log("Vortex stopped.")
         st.rerun()
 
@@ -818,6 +979,7 @@ with c3:
     if st.button("🛑 EMERGENCY STOP", type="secondary", use_container_width=True):
         st.session_state.running = False
         st.session_state.emergency_stop = True
+        stop_websocket_thread(st.session_state.ws_state)
         log("🛑 EMERGENCY STOP ACTIVATED.")
         st.rerun()
 
@@ -826,17 +988,13 @@ if st.session_state.emergency_stop:
 
 
 # ============================================================
-# BOT ENGINE LOOP (UNIVERSAL POSITION STOP-LOSS)
+# BOT ENGINE LOOP (FAIL-CLOSED + UNIVERSAL STOP-LOSS)
 # ============================================================
 
 def run_bot_cycle(client, daily_spent):
     if st.session_state.emergency_stop:
         st.session_state.running = False
-        st.rerun()
-        return
-
-    if trading_mode == "LIVE TRADING" and demo_mode:
-        st.session_state.running = False
+        stop_websocket_thread(st.session_state.ws_state)
         st.rerun()
         return
 
@@ -844,64 +1002,75 @@ def run_bot_cycle(client, daily_spent):
     if not (start_time <= current_time <= end_time):
         return
 
+    # FAIL CLOSED: if daily_spent could not be verified, do not open new positions
+    if daily_spent is None:
+        log_once("unverified_spend", "⚠️ Daily spend unverified (API error) — pausing new entries.")
+        return
+
     if daily_spent >= D(daily_cap):
+        log(f"🛑 Daily spending cap reached (${daily_spent:.2f} / ${daily_cap:.2f}). Stopping.")
         st.session_state.running = False
+        stop_websocket_thread(st.session_state.ws_state)
         st.rerun()
         return
 
-    # 1. GUARANTEED POSITION CHECK: Check ALL account positions first so stop-loss never misses!
+    # 1. GUARANTEED POSITION CHECK (FAIL CLOSED ON API ERROR)
     try:
         if trading_mode == "LIVE TRADING":
             pos_res = client.get_positions()
             active_positions = extract_all_positions(pos_res)
         else:
             active_positions = [p for p in st.session_state.paper_positions.values() if p["contracts"] > 0]
-
-        for pos in active_positions:
-            pos_key = f"{pos['ticker']}_{pos['outcome']}"
-            if pos_key in st.session_state.blacklisted_tickers:
-                continue
-
-            avg_entry = st.session_state.live_entry_prices.get(pos_key)
-            if not avg_entry and trading_mode == "LIVE TRADING":
-                try:
-                    fills_res = client.get_fills(ticker=pos['ticker'])
-                    avg_entry = reconstruct_average_entry(fills_res.get("fills", []), pos['ticker'], pos['outcome'])
-                    if avg_entry:
-                        st.session_state.live_entry_prices[pos_key] = avg_entry
-                except Exception:
-                    pass
-
-            exited = manage_position(
-                client=client, mode=trading_mode, position=pos, avg_entry=avg_entry,
-                take_profit_pct=take_profit_pct, stop_loss_pct=stop_loss_pct,
-                enable_panic=enable_panic_exit, panic_mins=panic_minutes_threshold
-            )
-            if exited:
-                st.session_state.last_trade_time = now_utc()
-                return
     except Exception as e:
-        log(f"⚠️ Position management sweep error: {e}")
+        log(f"⚠️ Position check failed ({e}) — skipping entries this tick (fail-closed).")
+        return
 
-    # If holding any position, hold off on new entries
-    if trading_mode == "PAPER TRADING":
-        if any(p["contracts"] > 0 for p in st.session_state.paper_positions.values()):
+    # Manage ALL open positions (never skip blacklisted_tickers here!)
+    for pos in active_positions:
+        pos_key = f"{pos['ticker']}_{pos['outcome']}"
+        avg_entry = st.session_state.live_entry_prices.get(pos_key)
+        if not avg_entry and trading_mode == "LIVE TRADING":
+            try:
+                fills_res = client.get_fills(ticker=pos["ticker"])
+                avg_entry = reconstruct_average_entry(fills_res.get("fills", []), pos["ticker"], pos["outcome"])
+                if avg_entry:
+                    st.session_state.live_entry_prices[pos_key] = avg_entry
+            except Exception:
+                pass
+
+        exited = manage_position(
+            client=client,
+            mode=trading_mode,
+            position=pos,
+            avg_entry=avg_entry,
+            take_profit_pct=take_profit_pct,
+            stop_loss_pct=stop_loss_pct,
+            enable_panic=enable_panic_exit,
+            panic_mins=panic_minutes_threshold,
+        )
+        if exited:
+            st.session_state.last_trade_time = now_utc()
             return
-    else:
-        try:
-            if active_positions:
-                return
-        except Exception:
-            pass
+
+    # Block any new entry if holding ANY position (or locally cached as open)
+    if active_positions:
+        return
+    if trading_mode == "LIVE TRADING" and st.session_state.live_entry_prices:
+        # Sync: exchange reports 0 open positions, so clear stale local cache
+        st.session_state.live_entry_prices.clear()
 
     # 2. ENTRY SCANNER
     try:
         market, found_outcome, entry_price = find_active_market_with_liquidity(
-            client, series_ticker, min_expiry_mins=float(min_minutes_to_expiry), 
-            outcome_mode=outcome_mode, 
-            min_up=min_entry_up, max_up=max_entry_up, 
-            min_down=min_entry_down, max_down=max_entry_down,
-            use_memory_filter=use_memory_filter
+            client,
+            series_ticker,
+            min_expiry_mins=float(min_minutes_to_expiry),
+            outcome_mode=outcome_mode,
+            min_up=min_entry_up,
+            max_up=max_entry_up,
+            min_down=min_entry_down,
+            max_down=max_entry_down,
+            use_memory_filter=use_memory_filter,
         )
 
         if not market or entry_price <= 0 or entry_price >= 100:
@@ -915,15 +1084,16 @@ def run_bot_cycle(client, daily_spent):
     if pos_key in st.session_state.blacklisted_tickers:
         return
 
-    signal = True
     prices = get_both_prices(client, ticker)
-    if not prices: return
+    if not prices:
+        return
     live_bid = prices[found_outcome]["bid"]
     spread = entry_price - live_bid
 
     cur_min = min_entry_up if found_outcome == "YES" else min_entry_down
-    cur_max = max_entry_up if found_outcome == "YES" else max_entry_up
+    cur_max = max_entry_up if found_outcome == "YES" else max_entry_down
 
+    signal = True
     if not (cur_min <= entry_price <= cur_max):
         signal = False
     elif spread > max_spread:
@@ -939,32 +1109,55 @@ def run_bot_cycle(client, daily_spent):
         st.session_state["last_status_log"] = None
         remaining_daily = D(daily_cap) - daily_spent
         contracts = calculate_contracts(D(max_dollars_trade), entry_price, remaining_daily)
+        if contracts <= 0:
+            return
 
-        if contracts > 0:
-            log(f"🌪️ VORTEX SIGNAL: BUY {contracts} {found_outcome} {ticker} @ {entry_price}¢")
-            try:
-                submit_trade(
-                    client=client, mode=trading_mode, ticker=ticker, outcome=found_outcome,
-                    action="BUY", contracts=contracts, outcome_cents=entry_price, reduce_only=False,
-                )
+        # Hard sanity cap before submitting
+        estimated_cost = D(contracts) * (D(entry_price) / D(100))
+        if estimated_cost > D(max_dollars_trade) or estimated_cost > remaining_daily:
+            log(f"🛑 Blocked oversized order: ${estimated_cost:.2f} > max ${max_dollars_trade:.2f} / rem ${remaining_daily:.2f}")
+            return
+
+        log(f"🌪️ VORTEX SIGNAL: BUY {contracts} {found_outcome} {ticker} @ {entry_price}¢ (${estimated_cost:.2f})")
+        try:
+            res = submit_trade(
+                client=client,
+                mode=trading_mode,
+                ticker=ticker,
+                outcome=found_outcome,
+                action="BUY",
+                contracts=contracts,
+                outcome_cents=entry_price,
+                reduce_only=False,
+            )
+            if res["fill_count"] > 0:
                 st.session_state.last_trade_time = now_utc()
-            except Exception:
-                pass
+        except Exception:
+            pass
 
 
 # ============================================================
-# TURBO-OPTIMIZED 1-SECOND MONITORING LOOP
+# 1-SECOND MONITORING LOOP (WITH CACHED ACCOUNT POLLS)
 # ============================================================
 
 @st.fragment(run_every=1)
 def render_dashboard_and_tick():
+    # Drain WebSocket logs & ticks into session state safely
+    for ws_log in st.session_state.ws_state.drain_logs():
+        st.session_state.logs.append(ws_log)
+    st.session_state.logs = st.session_state.logs[-40:]
+
+    ws_snap = st.session_state.ws_state.snapshot()
+    if ws_snap["active_ticker"]:
+        st.session_state.active_ticker = ws_snap["active_ticker"]
+        st.session_state.up_ask_display = ws_snap["up_ask_display"]
+        st.session_state.down_ask_display = ws_snap["down_ask_display"]
+        for t, hist in ws_snap["price_history"].items():
+            st.session_state.price_history[t] = hist
+
     st.subheader("🌪️ Vortex Dashboard & Daily Spend Tracker")
-    
+
     client = None
-    daily_spent = ZERO
-    live_bal = ZERO
-    live_pnl = ZERO
-    
     if key_id and private_key_text:
         try:
             client = KalshiClient(key_id=key_id, private_key_text=private_key_text, demo=demo_mode)
@@ -972,29 +1165,48 @@ def render_dashboard_and_tick():
             if st.session_state.running:
                 st.error(f"Private key error: {error}")
                 st.session_state.running = False
+                stop_websocket_thread(st.session_state.ws_state)
                 st.rerun()
 
-    if client:
+    now_mono = time.monotonic()
+    should_refresh_account = (
+        st.session_state.force_account_refresh
+        or (now_mono - st.session_state.last_account_refresh) >= ACCOUNT_REFRESH_SECONDS
+    )
+
+    if client and should_refresh_account:
+        st.session_state.last_account_refresh = now_mono
+        st.session_state.force_account_refresh = False
         try:
             bal_data = client.get_balance()
             live_bal = D(bal_data.get("balance", 0)) / D(100)
+            st.session_state.cached_live_balance = live_bal
             if st.session_state.starting_live_balance is None:
                 st.session_state.starting_live_balance = live_bal
-            live_pnl = live_bal - st.session_state.starting_live_balance
-        except Exception:
-            pass
+        except Exception as e:
+            log_once("bal_err", f"⚠️ Balance fetch failed: {e}")
 
-    if client and trading_mode == "LIVE TRADING":
-        try:
-            daily_spent = calculate_daily_spend(client)
-        except Exception:
-            pass
-    elif trading_mode == "PAPER TRADING":
-        daily_spent = sum((D(str(row.get("Cost/Value", row.get("Cost", "0"))).replace("$", "")) for row in st.session_state.paper_trades if row.get("Action") == "BUY"), ZERO)
+        if trading_mode == "LIVE TRADING":
+            try:
+                st.session_state.cached_daily_spent = calculate_daily_spend(client)
+            except Exception as e:
+                log_once("spend_err", f"⚠️ Daily spend fetch failed: {e}")
+                st.session_state.cached_daily_spent = None
+
+    live_bal = st.session_state.cached_live_balance
+    live_pnl = (live_bal - st.session_state.starting_live_balance) if st.session_state.starting_live_balance is not None else ZERO
+
+    if trading_mode == "LIVE TRADING":
+        daily_spent = st.session_state.cached_daily_spent
+    else:
+        daily_spent = sum(
+            (D(str(row.get("Cost/Value", row.get("Cost", "0"))).replace("$", "")) for row in st.session_state.paper_trades if row.get("Action") == "BUY"),
+            ZERO,
+        )
 
     paper_unrealized = ZERO
     if client and trading_mode == "PAPER TRADING":
-        for pk, p_data in st.session_state.paper_positions.items():
+        for _, p_data in st.session_state.paper_positions.items():
             if p_data["contracts"] > 0:
                 prices = get_both_prices(client, p_data["ticker"])
                 if prices:
@@ -1017,7 +1229,8 @@ def render_dashboard_and_tick():
         else:
             st.metric("Live Balance", f"${live_bal:.2f}")
     with c_dash4:
-        st.metric("Daily Spent", f"${daily_spent:.2f} / ${daily_cap:.2f}")
+        spent_str = f"${daily_spent:.2f}" if daily_spent is not None else "ERR"
+        st.metric("Daily Spent", f"{spent_str} / ${daily_cap:.2f}")
     with c_dash5:
         st.metric("Active Market", st.session_state.active_ticker or "--")
     with c_dash6:
@@ -1030,21 +1243,22 @@ def render_dashboard_and_tick():
     elif not st.session_state.running:
         st.info("Vortex is stopped. Choose your settings and press 'START VORTEX'.")
 
-    if len(st.session_state.price_history) > 1:
-        st.subheader("📈 100-Tick Historical Price Momentum (WebSocket Stream)")
-        st.line_chart(st.session_state.price_history, height=200)
+    active_hist = st.session_state.price_history.get(st.session_state.active_ticker, [])
+    if len(active_hist) > 1:
+        st.subheader(f"📈 100-Tick Historical Price Momentum ({st.session_state.active_ticker})")
+        st.line_chart(active_hist, height=200)
 
     if trading_mode == "PAPER TRADING" and any(p["contracts"] > 0 for p in st.session_state.paper_positions.values()):
         st.subheader("💼 Active Paper Positions")
         active_pos_list = []
-        for pk, p_data in st.session_state.paper_positions.items():
+        for _, p_data in st.session_state.paper_positions.items():
             if p_data["contracts"] > 0:
                 active_pos_list.append({
                     "Ticker": p_data["ticker"],
                     "Outcome": p_data["outcome"],
                     "Contracts": p_data["contracts"],
                     "Avg Entry": f"${p_data['avg_cost']:.4f}",
-                    "Total Cost": f"${(p_data['contracts'] * p_data['avg_cost']):.2f}"
+                    "Total Cost": f"${(p_data['contracts'] * p_data['avg_cost']):.2f}",
                 })
         st.dataframe(active_pos_list, use_container_width=True, hide_index=True)
 
@@ -1059,5 +1273,6 @@ def render_dashboard_and_tick():
         st.code("\n".join(st.session_state.logs[-15:]))
     else:
         st.info("Waiting for Vortex activity...")
+
 
 render_dashboard_and_tick()
