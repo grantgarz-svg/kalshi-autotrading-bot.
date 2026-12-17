@@ -154,6 +154,22 @@ def dollars_to_cents(value):
     return int((d * Decimal("100")).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
+def sanitize_key_id(raw_key_id):
+    if not raw_key_id:
+        return ""
+    return raw_key_id.strip().strip('"').strip("'").strip()
+
+
+def is_valid_key_id(cleaned_key_id):
+    if not cleaned_key_id:
+        return False
+    try:
+        uuid.UUID(cleaned_key_id)
+        return True
+    except ValueError:
+        return False
+
+
 def now_utc():
     return dt.datetime.now(dt.timezone.utc)
 
@@ -189,8 +205,9 @@ def append_order_log(row):
 
 
 def load_private_key(text):
+    cleaned = text.strip().replace("\\n", "\n")
     return serialization.load_pem_private_key(
-        text.encode("utf-8"),
+        cleaned.encode("utf-8"),
         password=None,
     )
 
@@ -220,7 +237,7 @@ def create_headers(key_id, private_key, method, url):
     path = urlparse(url).path
     signature = create_signature(private_key, timestamp, method, path)
     return {
-        "KALSHI-ACCESS-KEY": key_id,
+        "KALSHI-ACCESS-KEY": sanitize_key_id(key_id),
         "KALSHI-ACCESS-SIGNATURE": signature,
         "KALSHI-ACCESS-TIMESTAMP": timestamp,
         "Content-Type": "application/json",
@@ -229,7 +246,9 @@ def create_headers(key_id, private_key, method, url):
 
 class KalshiClient:
     def __init__(self, key_id, private_key_text, demo=False):
-        self.key_id = key_id.strip()
+        self.key_id = sanitize_key_id(key_id)
+        if not is_valid_key_id(self.key_id):
+            raise ValueError("Invalid Kalshi API Key ID format (expected UUID like a952bcbe-ec3b-4b5b-b8f9-11dae589608c).")
         self.private_key = load_private_key(private_key_text)
         self.base_url = DEMO_BASE_URL if demo else PROD_BASE_URL
 
@@ -323,13 +342,14 @@ async def ws_listener(ws_state, key_id, private_key_obj, demo, series_prefix):
     ws_url = DEMO_WS_URL if demo else PROD_WS_URL
     connect_params = inspect.signature(websockets.connect).parameters
     header_kwarg = "additional_headers" if "additional_headers" in connect_params else "extra_headers"
+    cleaned_key = sanitize_key_id(key_id)
 
     while not ws_state.stop_event.is_set():
         try:
             timestamp = str(int(time.time() * 1000))
             signature = create_signature(private_key_obj, timestamp, "GET", "/trade-api/ws/v2")
             headers = {
-                "KALSHI-ACCESS-KEY": key_id.strip(),
+                "KALSHI-ACCESS-KEY": cleaned_key,
                 "KALSHI-ACCESS-SIGNATURE": signature,
                 "KALSHI-ACCESS-TIMESTAMP": timestamp,
             }
@@ -703,7 +723,6 @@ def submit_trade(client, mode, ticker, outcome, action, contracts, outcome_cents
         st.session_state.last_fill_count = fill_count_value
         st.session_state.force_account_refresh = True
 
-        # Only cache entry price if we actually filled
         if action == "BUY" and fill_count_value > 0:
             avg_fill = order.get("average_fill_price")
             if avg_fill is not None:
@@ -829,7 +848,6 @@ def manage_position(client, mode, position, avg_entry, take_profit_pct, stop_los
         reduce_only=True,
     )
 
-    # Only clear and blacklist if the exit fully filled; otherwise retry next tick
     if res["fill_count"] > 0 and res["remaining_count"] == 0:
         st.session_state.blacklisted_tickers.add(pos_key)
         st.session_state.live_entry_prices.pop(pos_key, None)
@@ -852,7 +870,11 @@ with st.sidebar:
     key_id_default = st.secrets.get("KALSHI_API_KEY_ID", "") if "KALSHI_API_KEY_ID" in st.secrets else ""
     private_key_default = st.secrets.get("KALSHI_PRIVATE_KEY", "") if "KALSHI_PRIVATE_KEY" in st.secrets else ""
 
-    key_id = st.text_input("Kalshi API Key ID", value=key_id_default, type="password")
+    raw_key_id = st.text_input("Kalshi API Key ID", value=key_id_default, type="password")
+    key_id = sanitize_key_id(raw_key_id)
+    if key_id and not is_valid_key_id(key_id):
+        st.error("API Key ID must be a UUID (e.g., a952bcbe-ec3b-4b5b-b8f9-11dae589608c).")
+
     private_key_text = st.text_area("Private Key PEM", value=private_key_default, height=180)
 
     st.divider()
@@ -936,8 +958,8 @@ if trading_mode == "LIVE TRADING":
 c1, c2, c3 = st.columns(3)
 with c1:
     if st.button("▶ START VORTEX", type="primary", use_container_width=True):
-        if not key_id:
-            st.error("Enter your Kalshi API Key ID.")
+        if not is_valid_key_id(key_id):
+            st.error("Enter a valid Kalshi API Key ID (UUID format).")
         elif not private_key_text:
             st.error("Provide the private key.")
         elif trading_mode == "LIVE TRADING" and not live_confirmed:
@@ -1006,7 +1028,6 @@ def run_bot_cycle(client, daily_spent):
     if not (start_time <= current_time <= end_time):
         return
 
-    # FAIL CLOSED: if daily_spent could not be verified, do not open new positions
     if daily_spent is None:
         log_once("unverified_spend", "⚠️ Daily spend unverified (API error) — pausing new entries.")
         return
@@ -1029,7 +1050,6 @@ def run_bot_cycle(client, daily_spent):
         log(f"⚠️ Position check failed ({e}) — skipping entries this tick (fail-closed).")
         return
 
-    # Manage ALL open positions (never skip blacklisted_tickers here!)
     for pos in active_positions:
         pos_key = f"{pos['ticker']}_{pos['outcome']}"
         avg_entry = st.session_state.live_entry_prices.get(pos_key)
@@ -1056,11 +1076,9 @@ def run_bot_cycle(client, daily_spent):
             st.session_state.last_trade_time = now_utc()
             return
 
-    # Block any new entry if holding ANY position (or locally cached as open)
     if active_positions:
         return
     if trading_mode == "LIVE TRADING" and st.session_state.live_entry_prices:
-        # Sync: exchange reports 0 open positions, so clear stale local cache
         st.session_state.live_entry_prices.clear()
 
     # 2. ENTRY SCANNER
@@ -1116,7 +1134,6 @@ def run_bot_cycle(client, daily_spent):
         if contracts <= 0:
             return
 
-        # Hard sanity cap before submitting
         estimated_cost = D(contracts) * (D(entry_price) / D(100))
         if estimated_cost > D(max_dollars_trade) or estimated_cost > remaining_daily:
             log(f"🛑 Blocked oversized order: ${estimated_cost:.2f} > max ${max_dollars_trade:.2f} / rem ${remaining_daily:.2f}")
@@ -1146,7 +1163,6 @@ def run_bot_cycle(client, daily_spent):
 
 @st.fragment(run_every=1)
 def render_dashboard_and_tick():
-    # Drain WebSocket logs & ticks into session state safely
     for ws_log in st.session_state.ws_state.drain_logs():
         st.session_state.logs.append(ws_log)
     st.session_state.logs = st.session_state.logs[-40:]
@@ -1162,12 +1178,12 @@ def render_dashboard_and_tick():
     st.subheader("🌪️ Vortex Dashboard & Daily Spend Tracker")
 
     client = None
-    if key_id and private_key_text:
+    if is_valid_key_id(key_id) and private_key_text:
         try:
             client = KalshiClient(key_id=key_id, private_key_text=private_key_text, demo=demo_mode)
         except Exception as error:
             if st.session_state.running:
-                st.error(f"Private key error: {error}")
+                st.error(f"Auth/key error: {error}")
                 st.session_state.running = False
                 stop_websocket_thread(st.session_state.ws_state)
                 st.rerun()
