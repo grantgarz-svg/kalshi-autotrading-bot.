@@ -10,7 +10,7 @@ import inspect
 import threading
 import asyncio
 import websockets
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, ROUND_CEILING
 from urllib.parse import urlparse
 from pathlib import Path
 
@@ -112,6 +112,7 @@ DEFAULTS = {
     "cached_daily_spent": None,
     "last_account_refresh": 0.0,
     "force_account_refresh": True,
+    "last_auth_fingerprint": None,
     "last_trade_time": None,
     "active_ticker": None,
     "up_ask_display": "--",
@@ -446,14 +447,17 @@ def get_both_prices(client, ticker):
         no_levels = ob.get("no_dollars") or ob.get("no") or []
 
         def extract_best_bid(levels):
-            if not levels:
-                return 0
-            lvl = levels[-1]
-            if isinstance(lvl, (list, tuple)):
-                return dollars_to_cents(lvl[0])
-            if isinstance(lvl, dict):
-                return dollars_to_cents(lvl.get("price", 0))
-            return 0
+            best = 0
+            for lvl in levels:
+                if isinstance(lvl, (list, tuple)) and len(lvl) > 0:
+                    c = dollars_to_cents(lvl[0])
+                elif isinstance(lvl, dict):
+                    c = dollars_to_cents(lvl.get("price", 0))
+                else:
+                    c = 0
+                if c > best:
+                    best = c
+            return best
 
         yes_bid = extract_best_bid(yes_levels)
         no_bid = extract_best_bid(no_levels)
@@ -587,9 +591,28 @@ def reconstruct_average_entry(fills, ticker, outcome):
         if action not in ("BUY", "SELL"):
             continue
         qty = D(fill.get("count_fp") or fill.get("count") or 0)
-        price = D(fill.get("price_dollars") or fill.get("price") or 0)
-        if price > 1:
-            price = price / D(100)
+
+        if target_outcome == "NO":
+            raw_price = fill.get("no_price_dollars") or fill.get("no_price")
+            if raw_price is None:
+                yes_raw = fill.get("yes_price_dollars") or fill.get("yes_price") or fill.get("price_dollars") or fill.get("price")
+                if yes_raw is not None:
+                    yp = D(yes_raw)
+                    if yp > 1:
+                        yp = yp / D(100)
+                    price = D(1) - yp
+                else:
+                    price = ZERO
+            else:
+                price = D(raw_price)
+                if price > 1:
+                    price = price / D(100)
+        else:
+            raw_price = fill.get("yes_price_dollars") or fill.get("yes_price") or fill.get("price_dollars") or fill.get("price") or 0
+            price = D(raw_price)
+            if price > 1:
+                price = price / D(100)
+
         if qty <= 0 or price <= 0:
             continue
         relevant.append((str(fill.get("created_time", "")), action, qty, price))
@@ -629,7 +652,12 @@ def calculate_daily_spend(client):
         if str(fill.get("action", "")).lower() != "buy":
             continue
         qty = D(fill.get("count_fp") or fill.get("count") or 0)
-        price = D(fill.get("price_dollars") or fill.get("price") or 0)
+        side = str(fill.get("side", fill.get("outcome", ""))).upper()
+        if side == "NO":
+            raw_p = fill.get("no_price_dollars") or fill.get("no_price") or fill.get("price_dollars") or fill.get("price") or 0
+        else:
+            raw_p = fill.get("yes_price_dollars") or fill.get("yes_price") or fill.get("price_dollars") or fill.get("price") or 0
+        price = D(raw_p)
         if price > 1:
             price = price / D(100)
         fee = D(fill.get("fee_cost", 0))
@@ -729,6 +757,9 @@ def submit_trade(client, mode, ticker, outcome, action, contracts, outcome_cents
                 avg_fill_d = D(avg_fill)
                 if avg_fill_d > 1:
                     avg_fill_d = avg_fill_d / D(100)
+                # V2 book prices are YES-denominated; convert for NO positions
+                if outcome == "NO":
+                    avg_fill_d = D(1) - avg_fill_d
                 st.session_state.live_entry_prices[pos_key] = avg_fill_d
             else:
                 st.session_state.live_entry_prices[pos_key] = D(outcome_cents) / D(100)
@@ -820,23 +851,32 @@ def manage_position(client, mode, position, avg_entry, take_profit_pct, stop_los
         return False
 
     roi_pct = ((current - avg_entry) / avg_entry) * D(100)
+    tp_target_cents = int((avg_entry * (D(1) + D(take_profit_pct) / D(100)) * D(100)).to_integral_value(rounding=ROUND_CEILING))
+    tp_target_cents = min(99, max(1, tp_target_cents))
 
     reason = None
-    if take_profit_pct > 0 and roi_pct >= D(take_profit_pct):
+    sell_price_cents = current_bid
+
+    if take_profit_pct > 0 and (roi_pct >= D(take_profit_pct) or current_bid >= tp_target_cents):
         reason = f"TAKE PROFIT (+{roi_pct:.2f}%)"
+        # In live mode, submit at TP floor so Kalshi fills at best bid with price improvement even if bid dips 1c in transit
+        sell_price_cents = current_bid if mode == "PAPER TRADING" else max(1, min(current_bid, tp_target_cents))
     elif stop_loss_pct > 0 and roi_pct <= -D(stop_loss_pct):
         reason = f"STOP LOSS ({roi_pct:.2f}%)"
+        # In live mode, cross 2c below bid so IOC stop-loss doesn't miss on a fast drop
+        sell_price_cents = current_bid if mode == "PAPER TRADING" else max(1, current_bid - 2)
     elif enable_panic and mins_left is not None and mins_left <= panic_mins and current < avg_entry:
         reason = f"TIME PANIC EXIT ({roi_pct:.2f}%)"
+        sell_price_cents = current_bid if mode == "PAPER TRADING" else max(1, current_bid - 2)
 
     if reason is None:
         log_once(
-            f"holding_{ticker}",
-            f"📊 Holding {ticker} {outcome} | Entry: ${avg_entry:.4f} | Bid: ${current:.4f} | ROI: {roi_pct:+.2f}% (TP: +{take_profit_pct}%, SL: -{stop_loss_pct}%)",
+            f"holding_{ticker}_{current_bid}",
+            f"📊 Holding {ticker} {outcome} | Entry: ${avg_entry:.2f} | Bid: {current_bid}¢ | TP Target: {tp_target_cents}¢ | ROI: {roi_pct:+.2f}%",
         )
         return False
 
-    log(f"🌪️ VORTEX {reason}: {ticker} {outcome} entry=${avg_entry:.4f}, bid=${current:.4f}")
+    log(f"🌪️ VORTEX {reason}: {ticker} {outcome} entry=${avg_entry:.4f}, bid={current_bid}¢, limit={sell_price_cents}¢")
     res = submit_trade(
         client=client,
         mode=mode,
@@ -844,7 +884,7 @@ def manage_position(client, mode, position, avg_entry, take_profit_pct, stop_los
         outcome=outcome,
         action="SELL",
         contracts=contracts,
-        outcome_cents=current_bid,
+        outcome_cents=sell_price_cents,
         reduce_only=True,
     )
 
@@ -865,7 +905,7 @@ def manage_position(client, mode, position, avg_entry, take_profit_pct, stop_los
 with st.sidebar:
     st.header("🔑 Account")
     trading_mode = st.radio("Trading mode", ["PAPER TRADING", "LIVE TRADING"], index=0)
-    demo_mode = st.checkbox("Use Kalshi Demo API", value=True)
+    demo_mode = st.checkbox("Use Kalshi Demo API", value=False)
 
     key_id_default = st.secrets.get("KALSHI_API_KEY_ID", "") if "KALSHI_API_KEY_ID" in st.secrets else ""
     private_key_default = st.secrets.get("KALSHI_PRIVATE_KEY", "") if "KALSHI_PRIVATE_KEY" in st.secrets else ""
@@ -876,6 +916,13 @@ with st.sidebar:
         st.error("API Key ID must be a UUID (e.g., a952bcbe-ec3b-4b5b-b8f9-11dae589608c).")
 
     private_key_text = st.text_area("Private Key PEM", value=private_key_default, height=180)
+
+    auth_fingerprint = (key_id, bool(private_key_text.strip()), demo_mode)
+    if st.session_state.last_auth_fingerprint != auth_fingerprint:
+        st.session_state.last_auth_fingerprint = auth_fingerprint
+        st.session_state.force_account_refresh = True
+        st.session_state.last_status_log = None
+        st.session_state.starting_live_balance = None
 
     st.divider()
     st.header("📊 Market & WebSocket Memory")
@@ -1052,15 +1099,18 @@ def run_bot_cycle(client, daily_spent):
 
     for pos in active_positions:
         pos_key = f"{pos['ticker']}_{pos['outcome']}"
-        avg_entry = st.session_state.live_entry_prices.get(pos_key)
-        if not avg_entry and trading_mode == "LIVE TRADING":
-            try:
-                fills_res = client.get_fills(ticker=pos["ticker"])
-                avg_entry = reconstruct_average_entry(fills_res.get("fills", []), pos["ticker"], pos["outcome"])
-                if avg_entry:
-                    st.session_state.live_entry_prices[pos_key] = avg_entry
-            except Exception:
-                pass
+        if trading_mode == "PAPER TRADING":
+            avg_entry = pos.get("avg_cost")
+        else:
+            avg_entry = st.session_state.live_entry_prices.get(pos_key)
+            if not avg_entry:
+                try:
+                    fills_res = client.get_fills(ticker=pos["ticker"])
+                    avg_entry = reconstruct_average_entry(fills_res.get("fills", []), pos["ticker"], pos["outcome"])
+                    if avg_entry:
+                        st.session_state.live_entry_prices[pos_key] = avg_entry
+                except Exception:
+                    pass
 
         exited = manage_position(
             client=client,
@@ -1225,12 +1275,14 @@ def render_dashboard_and_tick():
         )
 
     paper_unrealized = ZERO
+    paper_bid_cache = {}
     if client and trading_mode == "PAPER TRADING":
-        for _, p_data in st.session_state.paper_positions.items():
+        for pk, p_data in st.session_state.paper_positions.items():
             if p_data["contracts"] > 0:
                 prices = get_both_prices(client, p_data["ticker"])
                 if prices:
                     current_bid_cents = prices[p_data["outcome"]]["bid"]
+                    paper_bid_cache[pk] = current_bid_cents
                     if current_bid_cents > 0:
                         current_val = D(current_bid_cents) / D(100)
                         paper_unrealized += (current_val - p_data["avg_cost"]) * p_data["contracts"]
@@ -1271,13 +1323,19 @@ def render_dashboard_and_tick():
     if trading_mode == "PAPER TRADING" and any(p["contracts"] > 0 for p in st.session_state.paper_positions.values()):
         st.subheader("💼 Active Paper Positions")
         active_pos_list = []
-        for _, p_data in st.session_state.paper_positions.items():
+        for pk, p_data in st.session_state.paper_positions.items():
             if p_data["contracts"] > 0:
+                bid_c = paper_bid_cache.get(pk, 0)
+                tp_c = int((p_data["avg_cost"] * (D(1) + D(take_profit_pct) / D(100)) * D(100)).to_integral_value(rounding=ROUND_CEILING))
+                roi = (((D(bid_c) / D(100)) - p_data["avg_cost"]) / p_data["avg_cost"] * D(100)) if (bid_c > 0 and p_data["avg_cost"] > 0) else ZERO
                 active_pos_list.append({
                     "Ticker": p_data["ticker"],
                     "Outcome": p_data["outcome"],
                     "Contracts": p_data["contracts"],
-                    "Avg Entry": f"${p_data['avg_cost']:.4f}",
+                    "Avg Entry": f"${p_data['avg_cost']:.2f}",
+                    "Current Bid": f"{bid_c}¢" if bid_c > 0 else "--",
+                    "TP Target": f"{min(99, max(1, tp_c))}¢",
+                    "Live ROI": f"{roi:+.2f}%",
                     "Total Cost": f"${(p_data['contracts'] * p_data['avg_cost']):.2f}",
                 })
         st.dataframe(active_pos_list, use_container_width=True, hide_index=True)
